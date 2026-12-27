@@ -119,6 +119,8 @@ typedef struct NotifyNode
     ULONG nn_NumParams;
     IPTR *nn_Params;    /* FIXME: use nn_Params[1] and tweak stuff below */
     IPTR *nn_NewParams; /* For MUIV_EveryTime */
+    ULONG nn_Serial;    /* Order of creation within the table */
+    BOOL nn_Retired;    /* Killed, but a delivery is still running */
 } *NNode;
 
 typedef struct NotifyNodeIX
@@ -128,30 +130,24 @@ typedef struct NotifyNodeIX
 } *NNodeIX;
 
 /*
- * The instance still stores a MinList pointer. Objects that have
- * notifications allocate this header instead. Each delivery keeps its
- * cursor on the stack. Removal repairs those cursors before unlinking,
- * because a callback may dispose the source object: ForeachNode would
- * then follow mln_Succ in the freed node and never return.
- * An executing node is freed after its callback, not while its message
- * is still on the stack.
+ * The notifications of one object.  mnd_NotifyList is public instance data
+ * and is typed as a MinList pointer, so the list has to be the first member.
+ *
+ * A notification method may do anything, including killing notifications on
+ * the object that is being set or disposing that object.  Nothing is
+ * unlinked or freed while a delivery is running: a killed node is only
+ * marked retired, and nt_Busy counts the deliveries, nested ones included.
+ * The delivery that brings nt_Busy back to 0 sweeps the retired nodes.  The
+ * list therefore never changes under a loop, except by growing at its tail.
  */
-struct NotifyWalk
+struct NotifyTable
 {
-    struct NotifyWalk *previous;
-    NNode next;
-    NNode last;
+    struct MinList nt_Nodes;
+    ULONG nt_NextSerial;
+    ULONG nt_Busy;
+    BOOL nt_Sweep;      /* At least one node is retired */
+    BOOL nt_Orphaned;   /* The object is gone, the table goes with the sweep */
 };
-
-struct NotifyList
-{
-    struct MinList list;
-    struct NotifyWalk *walk;
-    BOOL disposed;
-};
-
-#define NN_RUNNING 1
-#define NN_REMOVED 2
 
 static struct NotifyNode *CreateNNode(struct MUI_NotifyData *data,
     struct MUIP_Notify *msg)
@@ -159,9 +155,6 @@ static struct NotifyNode *CreateNNode(struct MUI_NotifyData *data,
     ULONG i, paramsize;
 
     struct NotifyNode *nnode;
-
-    if (msg->FollowParams > ((ULONG)-1 / sizeof(IPTR) / 2) - 1)
-        return NULL;
 
     if ((msg->TrigAttr == MUIA_Window_InputEvent)
         && (msg->TrigVal != MUIV_EveryTime))
@@ -227,33 +220,68 @@ static struct NotifyNode *CreateNNode(struct MUI_NotifyData *data,
     return NULL;
 }
 
-static void DeleteNNode(struct MUI_NotifyData *data,
-    struct NotifyNode *nnode)
+static void FreeNNode(NNode nnode)
 {
-    struct NotifyList *list;
-    struct NotifyWalk *walk;
+    mui_free(nnode->nn_Params);
+    mui_free(nnode);
+}
 
-    list = (struct NotifyList *)data->mnd_NotifyList;
-    for (walk = list->walk; walk != NULL; walk = walk->previous)
+/*
+ * Free every retired node, and the table itself once its object is gone.
+ * Must not be called while nt_Busy is non-zero.
+ */
+static void SweepNotifyTable(struct NotifyTable *table)
+{
+    struct MinNode *node;
+    struct MinNode *succ;
+
+    node = table->nt_Nodes.mlh_Head;
+    while ((succ = node->mln_Succ) != NULL)
     {
-        if (walk->next == nnode)
+        if (((NNode) node)->nn_Retired)
         {
-            if (nnode == walk->last)
-                walk->next = NULL;
-            else
-                walk->next = (NNode)nnode->nn_Node.mln_Succ;
+            Remove((struct Node *)node);
+            FreeNNode((NNode) node);
         }
-        if (walk->last == nnode)
-            walk->last = (NNode)nnode->nn_Node.mln_Pred;
+        node = succ;
     }
-    Remove((struct Node *)nnode);
-    if (nnode->nn_Active)
-        nnode->nn_Active = NN_REMOVED;
-    else
+    table->nt_Sweep = FALSE;
+
+    if (table->nt_Orphaned)
+        mui_free(table);
+}
+
+/*
+ * Kill the first live notification on attr.  dest is only compared when
+ * match_dest is set.  Returns 1 if there was one, else 0.
+ */
+static IPTR KillFirstNotify(struct MUI_NotifyData *data, ULONG attr,
+    BOOL match_dest, APTR dest)
+{
+    struct NotifyTable *table;
+    struct MinNode *node;
+    NNode nnode;
+
+    table = (struct NotifyTable *)data->mnd_NotifyList;
+    if (table == NULL)
+        return 0;
+
+    for (node = table->nt_Nodes.mlh_Head; node->mln_Succ != NULL;
+        node = node->mln_Succ)
     {
-        mui_free(nnode->nn_Params);
-        mui_free(nnode);
+        nnode = (NNode) node;
+        if (nnode->nn_Retired || nnode->nn_TrigAttr != attr)
+            continue;
+        if (match_dest && nnode->nn_DestObj != dest)
+            continue;
+
+        nnode->nn_Retired = TRUE;
+        table->nt_Sweep = TRUE;
+        if (table->nt_Busy == 0)
+            SweepNotifyTable(table);
+        return 1;
     }
+    return 0;
 }
 
 
@@ -313,6 +341,7 @@ IPTR Notify__OM_NEW(struct IClass *cl, Object *obj, struct opSet *msg)
 IPTR Notify__OM_DISPOSE(struct IClass *cl, Object *obj, Msg msg)
 {
     struct MinNode *node;
+    struct NotifyTable *table;
     struct MUI_NotifyData *data = INST_DATA(cl, obj);
 
     ZuneTrace("zune: Notify DISPOSE obj=%lx attrs=%lx nlist=%lx\n",
@@ -325,29 +354,83 @@ IPTR Notify__OM_DISPOSE(struct IClass *cl, Object *obj, Msg msg)
         data->mnd_Attributes = NULL;
     }
 
-    if (data->mnd_NotifyList)
+    table = (struct NotifyTable *)data->mnd_NotifyList;
+    if (table != NULL)
     {
-        struct NotifyList *list;
-
-        list = (struct NotifyList *)data->mnd_NotifyList;
-        list->disposed = TRUE;
-        while ((node = list->list.mlh_Head)->mln_Succ)
-            DeleteNNode(data, (struct NotifyNode *)node);
-        /* A delivery still on the stack frees the header when it unwinds. */
-        if (!list->walk)
-            mui_free(list);
         data->mnd_NotifyList = NULL;
+        for (node = table->nt_Nodes.mlh_Head; node->mln_Succ != NULL;
+            node = node->mln_Succ)
+            ((NNode) node)->nn_Retired = TRUE;
+        table->nt_Orphaned = TRUE;
+
+        /* If one of our own notifications is disposing us, OM_SET further
+         * up the stack still holds the table and does the sweep. */
+        if (table->nt_Busy == 0)
+            SweepNotifyTable(table);
     }
 
     ZuneTrace("zune: Notify DISPOSE super obj=%lx\n", (ULONG) obj);
     {
         IPTR rc;
 
-        /* Rootclass OM_DISPOSE returns the block to the allocator. */
         rc = DoSuperMethodA(cl, obj, msg);
         ZuneTrace("zune: Notify DISPOSE done obj=%lx\n", (ULONG) obj);
         return rc;
     }
+}
+
+/* TRUE if obj belongs to the public class id or to a subclass of it. */
+static BOOL IsKindOf(Object *obj, CONST_STRPTR id)
+{
+    struct IClass *c;
+
+    for (c = OCLASS(obj); c != NULL; c = c->cl_Super)
+    {
+        if (c->cl_ID != NULL && strcmp((char *)c->cl_ID, (char *)id) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * The window an object belongs to, or NULL.  Only Area objects have the
+ * render info that _win() reads.  Menu items are plain Notify objects, so
+ * climb from them to the first ancestor that is an Area or the window.
+ */
+static Object *FindNotifyWindow(Object *obj)
+{
+    while (obj != NULL)
+    {
+        if (IsKindOf(obj, MUIC_Area))
+            return muiRenderInfo(obj) != NULL ? _win(obj) : NULL;
+        if (IsKindOf(obj, MUIC_Window))
+            return obj;
+        obj = muiNotifyData(obj)->mnd_ParentObject;
+    }
+    return NULL;
+}
+
+/* Translate the MUIV_Notify_#? placeholders.  NULL: nobody to notify. */
+static Object *FindNotifyDest(Object *obj, APTR dest)
+{
+    switch ((IPTR) dest)
+    {
+    case MUIV_Notify_Self:
+        return obj;
+
+    case MUIV_Notify_Window:
+        return FindNotifyWindow(obj);
+
+    case MUIV_Notify_Application:
+        /* Not connected to an application yet */
+        if (muiGlobalInfo(obj) == NULL)
+            return NULL;
+        return _app(obj);
+
+    case MUIV_Notify_Parent:
+        return muiNotifyData(obj)->mnd_ParentObject;
+    }
+    return (Object *) dest;
 }
 
 static void check_notify(NNode nnode, Object *obj, struct TagItem *tag)
@@ -429,30 +512,8 @@ static void check_notify(NNode nnode, Object *obj, struct TagItem *tag)
 
     if (donotify)
     {
-        switch ((IPTR) nnode->nn_DestObj)
-        {
-        case MUIV_Notify_Application:
-            destobj = muiGlobalInfo(obj) ? _app(obj) : NULL;
-            break;
-        case MUIV_Notify_Self:
-            destobj = obj;
-            break;
-        case MUIV_Notify_Parent:
-            destobj = _parent(obj);
-            break;
-        case MUIV_Notify_Window:
-            /*
-             * Menuitem is a Notify, not an Area. _win() would read Area
-             * instance data that this object does not have.
-             */
-            destobj = NULL;
-            get(obj, MUIA_WindowObject, &destobj);
-            break;
-        default:
-            destobj = nnode->nn_DestObj;
-        }
-
-        if (!destobj)
+        destobj = FindNotifyDest(obj, nnode->nn_DestObj);
+        if (destobj == NULL)
             return;
 
         params = nnode->nn_Params;
@@ -475,18 +536,40 @@ static void check_notify(NNode nnode, Object *obj, struct TagItem *tag)
             }
         }
 
-        nnode->nn_Active = NN_RUNNING;
+        nnode->nn_Active = TRUE;
 
         /* call method */
         DoMethodA(destobj, (Msg) params);
 
-        if (nnode->nn_Active == NN_REMOVED)
-        {
-            mui_free(nnode->nn_Params);
-            mui_free(nnode);
-        }
-        else
-            nnode->nn_Active = FALSE;
+        /* obj may be gone by now.  The node is not: see NotifyTable. */
+        nnode->nn_Active = FALSE;
+    }
+}
+
+/*
+ * Run the notifications that match one attribute.  A method may add more
+ * notifications to this object; those carry a serial of limit or above and
+ * wait for the next set(), otherwise a method that kills and re-adds its
+ * own notification would be called forever.
+ */
+static void DeliverNotify(struct NotifyTable *table, Object *obj,
+    struct TagItem *tag)
+{
+    struct MinNode *node;
+    NNode nnode;
+    ULONG limit;
+
+    limit = table->nt_NextSerial;
+    for (node = table->nt_Nodes.mlh_Head; node->mln_Succ != NULL;
+        node = node->mln_Succ)
+    {
+        nnode = (NNode) node;
+        if ((LONG) (nnode->nn_Serial - limit) >= 0)
+            break;
+        if (!nnode->nn_Retired)
+            check_notify(nnode, obj, tag);
+        if (table->nt_Orphaned)
+            break;
     }
 }
 
@@ -499,9 +582,7 @@ IPTR Notify__OM_SET(struct IClass *cl, Object *obj, struct opSet *msg)
     struct TagItem *tags = msg->ops_AttrList;
     BOOL no_notify = FALSE;
     struct TagItem *tag;
-    struct NotifyList *list;
-    struct NotifyWalk walk;
-    NNode node;
+    struct NotifyTable *table;
 
     /* There are many ways to find out what tag items provided by set()
      ** we do know. The best way should be using NextTagItem() and simply
@@ -529,13 +610,10 @@ IPTR Notify__OM_SET(struct IClass *cl, Object *obj, struct opSet *msg)
             break;
 
         case MUIA_ObjectID:
-            if (data->mnd_ObjectID == tag->ti_Data)
-                tag->ti_Tag = TAG_IGNORE;
             data->mnd_ObjectID = (ULONG) tag->ti_Data;
             break;
 
         case MUIA_UserData:
-            /* Classic MUI delivers repeated assignments of UserData too. */
             data->mnd_UserData = tag->ti_Data;
             break;
         }
@@ -544,31 +622,20 @@ IPTR Notify__OM_SET(struct IClass *cl, Object *obj, struct opSet *msg)
     /*
      * check for notifications
      */
-    if (!data->mnd_NotifyList || no_notify)
+    table = (struct NotifyTable *)data->mnd_NotifyList;
+    if (table == NULL || no_notify)
         return 0;
 
-    list = (struct NotifyList *)data->mnd_NotifyList;
-    walk.previous = list->walk;
-    list->walk = &walk;
+    /* From the first method call on, only table is safe to look at: obj and
+     * data are gone if that method disposed the object. */
+    table->nt_Busy++;
     tags = msg->ops_AttrList;
-    while (!list->disposed && (tag = NextTagItem(&tags)))
-    {
-        walk.next = (NNode)list->list.mlh_Head;
-        walk.last = (NNode)list->list.mlh_TailPred;
-        while (!list->disposed && walk.next != NULL
-            && walk.next->nn_Node.mln_Succ != NULL)
-        {
-            node = walk.next;
-            if (node == walk.last)
-                walk.next = NULL;
-            else
-                walk.next = (NNode)node->nn_Node.mln_Succ;
-            check_notify(node, obj, tag);
-        }
-    }
-    list->walk = walk.previous;
-    if (list->disposed && list->walk == NULL)
-        mui_free(list);
+    while (!table->nt_Orphaned && (tag = NextTagItem(&tags)) != NULL)
+        DeliverNotify(table, obj, tag);
+    table->nt_Busy--;
+
+    if (table->nt_Busy == 0 && (table->nt_Sweep || table->nt_Orphaned))
+        SweepNotifyTable(table);
 
     return 0;
 }
@@ -698,23 +765,8 @@ IPTR Notify__MUIM_KillNotify(struct IClass *cl, Object *obj,
     struct MUIP_KillNotify *msg)
 {
     struct MUI_NotifyData *data = INST_DATA(cl, obj);
-    struct MinNode *node;
-    struct NotifyNode *nnode;
 
-    if (!data->mnd_NotifyList)
-        return 0;
-
-    for (node = data->mnd_NotifyList->mlh_Head; node->mln_Succ;
-        node = node->mln_Succ)
-    {
-        nnode = (NNode) node;
-        if (msg->TrigAttr == nnode->nn_TrigAttr)
-        {
-            DeleteNNode(data, nnode);
-            return 1;
-        }
-    }
-    return 0;
+    return KillFirstNotify(data, msg->TrigAttr, FALSE, NULL);
 }
 
 
@@ -726,24 +778,8 @@ IPTR Notify__MUIM_KillNotifyObj(struct IClass *cl, Object *obj,
     struct MUIP_KillNotifyObj *msg)
 {
     struct MUI_NotifyData *data = INST_DATA(cl, obj);
-    struct MinNode *node;
-    struct NotifyNode *nnode;
 
-    if (!data->mnd_NotifyList)
-        return 0;
-
-    for (node = data->mnd_NotifyList->mlh_Head; node->mln_Succ;
-        node = node->mln_Succ)
-    {
-        nnode = (NNode) node;
-        if ((msg->TrigAttr == nnode->nn_TrigAttr)
-            && (msg->dest == nnode->nn_DestObj))
-        {
-            DeleteNNode(data, nnode);
-            return 1;
-        }
-    }
-    return 0;
+    return KillFirstNotify(data, msg->TrigAttr, TRUE, (APTR) msg->dest);
 }
 
 
@@ -780,26 +816,33 @@ IPTR Notify__MUIM_Notify(struct IClass *cl, Object *obj,
     struct MUIP_Notify *msg)
 {
     struct MUI_NotifyData *data = INST_DATA(cl, obj);
+    struct NotifyTable *table;
     struct NotifyNode *nnode;
 
     if (msg->FollowParams < 1)
         return FALSE;
 
-    if (data->mnd_NotifyList == NULL)
+    table = (struct NotifyTable *)data->mnd_NotifyList;
+    if (table == NULL)
     {
-        if (!(data->mnd_NotifyList = (struct MinList *)
-                mui_alloc_struct(struct NotifyList)))
-              return FALSE;
-        NewList((struct List *)data->mnd_NotifyList);
-        ((struct NotifyList *)data->mnd_NotifyList)->walk = NULL;
-        ((struct NotifyList *)data->mnd_NotifyList)->disposed = FALSE;
+        table = mui_alloc_struct(struct NotifyTable);
+        if (table == NULL)
+            return FALSE;
+        NewList((struct List *)&table->nt_Nodes);
+        table->nt_NextSerial = 0;
+        table->nt_Busy = 0;
+        table->nt_Sweep = FALSE;
+        table->nt_Orphaned = FALSE;
+        data->mnd_NotifyList = &table->nt_Nodes;
     }
 
     nnode = CreateNNode(data, msg);
     if (NULL == nnode)
         return FALSE;
 
-    AddTail((struct List *)data->mnd_NotifyList, (struct Node *)nnode);
+    nnode->nn_Retired = FALSE;
+    nnode->nn_Serial = table->nt_NextSerial++;
+    AddTail((struct List *)&table->nt_Nodes, (struct Node *)nnode);
     return TRUE;
 }
 
@@ -920,22 +963,36 @@ IPTR Notify__MUIM_DisconnectParent(struct IClass *cl, Object *obj,
 IPTR Notify__MUIM_GetConfigItem(struct IClass *cl, Object *obj,
     struct MUIP_GetConfigItem *msg)
 {
-    struct MUI_GlobalInfo *gi;
+    struct MUI_GlobalInfo *info;
+    struct MUIP_Configdata_GetULong nmsg;
+    struct MUIP_Configdata_GetString smsg;
+    Object *config;
+    IPTR value;
 
-    (void)cl;
-
-    /*
-     * Dataspace_Find returns the address of the stored record.  Layout
-     * hooks use the stored ULONG as a coordinate, so the value has to be
-     * resolved by Configdata.  Storing the record address places children
-     * at pointer-sized left/width.
-     */
-    gi = muiGlobalInfo(obj);
-    if (!msg->storage || !gi || !gi->mgi_Configdata ||
-        gi->mgi_Configdata == obj)
+    info = muiGlobalInfo(obj);
+    config = (info != NULL) ? info->mgi_Configdata : NULL;
+    if (config == NULL || msg->storage == NULL)
         return FALSE;
 
-    return DoMethodA(gi->mgi_Configdata, (Msg)msg);
+    /*
+     * Callers expect a number for a numeric setting and a pointer for all
+     * others.  The configdata getters also know the builtin defaults, which
+     * a plain MUIM_Dataspace_Find does not.
+     */
+    if (ZuneConfigIsNumeric(msg->id))
+    {
+        nmsg.MethodID = MUIM_Configdata_GetULong;
+        nmsg.id = msg->id;
+        *msg->storage = DoMethodA(config, (Msg) &nmsg);
+        return TRUE;
+    }
+
+    smsg.MethodID = MUIM_Configdata_GetString;
+    smsg.id = msg->id;
+    value = DoMethodA(config, (Msg) &smsg);
+    if (value != 0)
+        *msg->storage = value;
+    return value != 0;
 }
 
 

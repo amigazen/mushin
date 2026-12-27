@@ -1399,42 +1399,19 @@ static IPTR Configdata_LoadPubScreens(struct IClass *cl, Object *obj,
 }
 
 /*
- * MUIM_GetConfigItem
- * Builtin numeric settings store the ULONG.  Custom settings keep the
- * dataspace pointer (image spec, font, string).  A missing builtin still
- * returns its default so the caller does not keep an uninitialized stack
- * long.
+ * TRUE if the setting is a number, i.e. MUIM_Configdata_GetULong is the
+ * getter for it.  Everything else is stored as a string or a spec.
  */
-IPTR Configdata__MUIM_GetConfigItem(struct IClass *cl, Object *obj,
-    struct MUIP_GetConfigItem *msg)
+BOOL ZuneConfigIsNumeric(ULONG id)
 {
-    int i;
-    IPTR value;
-    struct MUIP_Configdata_GetULong getul;
-    struct MUIP_Configdata_GetString getstr;
+    const struct def_ulval *def;
 
-    if (!msg->storage)
-        return FALSE;
-
-    for (i = 0; DefULValues[i].id; i++)
+    for (def = DefULValues; def->id != 0; def++)
     {
-        if (DefULValues[i].id == msg->id)
-        {
-            getul.MethodID = MUIM_Configdata_GetULong;
-            getul.id = msg->id;
-            *msg->storage = Configdata__MUIM_GetULong(cl, obj, &getul);
+        if (def->id == id)
             return TRUE;
-        }
     }
-
-    getstr.MethodID = MUIM_Configdata_GetString;
-    getstr.id = msg->id;
-    value = Configdata__MUIM_GetString(cl, obj, &getstr);
-    if (!value)
-        return FALSE;
-
-    *msg->storage = value;
-    return TRUE;
+    return FALSE;
 }
 
 /*
@@ -1454,8 +1431,6 @@ BOOPSI_DISPATCHER(IPTR, Configdata_Dispatcher, cl, obj, msg)
         return Configdata__MUIM_GetString(cl, obj, (APTR) msg);
     case MUIM_Configdata_GetULong:
         return Configdata__MUIM_GetULong(cl, obj, (APTR) msg);
-    case MUIM_GetConfigItem:
-        return Configdata__MUIM_GetConfigItem(cl, obj, (APTR) msg);
     case MUIM_Configdata_SetULong:
         return Configdata__MUIM_SetULong(cl, obj, (APTR) msg);
     case MUIM_Configdata_SetImspec:

@@ -3302,6 +3302,7 @@ struct MQNode {
 
 static ULONG WindowOpen(struct IClass *cl, Object *obj);
 static ULONG WindowClose(struct IClass *cl, Object *obj);
+IPTR Window__MUIM_Cleanup(struct IClass *cl, Object *obj, Msg msg);
 
 /**************************************************************************
  OM_DISPOSE
@@ -4022,6 +4023,31 @@ static void WindowShow (struct IClass *cl, Object *obj)
     ZuneTrace("zune: WindowShow DoShowMethod done\n");
 }
 
+/*
+ * Get everything that depends on the screen, then run MUIM_Window_Setup.
+ * A subclass may use MUIA_Window_Screen in its Setup before it calls its
+ * superclass (IBrowse does, and locks the public screen itself if the
+ * attribute is NULL), so the render info cannot wait for our own Setup.
+ *
+ * If Setup fails, a subclass may or may not have reached our Setup and
+ * Cleanup methods.  wd_Background starts as NULL and Cleanup clears
+ * mri_Screen, which tells what is left to undo.
+ */
+static BOOL AcquireDisplay(struct IClass *cl, Object *obj)
+{
+    struct MUI_WindowData *data = INST_DATA(cl, obj);
+
+    data->wd_Background = NULL;
+    if (!SetupRenderInfo(obj, data, &data->wd_RenderInfo))
+        return FALSE;
+    if (DoMethod(obj, MUIM_Window_Setup))
+        return TRUE;
+
+    if (data->wd_RenderInfo.mri_Screen != NULL)
+        Window__MUIM_Cleanup(cl, obj, NULL);
+    return FALSE;
+}
+
 static ULONG WindowOpen(struct IClass *cl, Object *obj)
 {
     struct MUI_WindowData *data = INST_DATA(cl, obj);
@@ -4029,22 +4055,8 @@ static ULONG WindowOpen(struct IClass *cl, Object *obj)
     if (!data->wd_RootObject)
         return FALSE;
 
-    /*
-     * Lock the screen before the subclass sees MUIM_Window_Setup.
-     * IBrowse reads MUIA_Window_Screen and locks it itself when the
-     * pointer is still NULL, then calls super.  Super must not
-     * LockPubScreen again or intuition waits forever.
-     */
-    if (!SetupRenderInfo(obj, data, &data->wd_RenderInfo))
+    if (!AcquireDisplay(cl, obj))
         return FALSE;
-
-    if (!DoMethod(obj, MUIM_Window_Setup))
-    {
-        zune_imspec_cleanup(data->wd_Background);
-        data->wd_Background = NULL;
-        CleanupRenderInfo(data, &data->wd_RenderInfo);
-        return FALSE;
-    }
 
     /* I got display info, so calculate your display dependant data */
     if (!DoSetupMethod(data->wd_RootObject, &data->wd_RenderInfo))
@@ -4325,7 +4337,7 @@ IPTR Window__MUIM_Setup(struct IClass *cl, Object *obj, Msg msg)
 {
     struct MUI_WindowData *data = INST_DATA(cl, obj);
 
-    /* Screen lock is WindowOpen's job. See the note there. */
+    /* The render info is already set up, see AcquireDisplay(). */
     data->wd_Background = zune_imspec_setup(MUII_WindowBack, &data->wd_RenderInfo);
 
     if ((muiGlobalInfo(obj))->mgi_Prefs->window_redraw == WINDOW_REDRAW_WITH_CLEAR)

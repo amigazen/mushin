@@ -6,13 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 The baseline is [`ab805da`](https://github.com/amigazen/mushin/commit/ab805da00d0b1bbc42af1da14cfd6c4c9ba659dc) (21 October 2025), the initial import of the AROS Zune components. That import contained `src/workbench/libs/muimaster`, `src/workbench/classes`, and `src/workbench/prefs`. 
 
+## [2026-12-27]
+
+### Changed
+
+- `Notify` marks a killed notification and frees it when the outermost `OM_SET` on that object has finished, so a method can kill notifications or dispose the object while they are being delivered. A notification added during a delivery takes effect from the next `OM_SET`.
+- `MUIM_GetConfigItem` is handled by `Notify` alone. It reads numeric settings with `MUIM_Configdata_GetULong` and all others with `MUIM_Configdata_GetString`.
+- `Group` `Draw` sends `MUIM_Virtgroup_InstallClip` and `MUIM_Virtgroup_RemoveClip`, and only to objects of `Virtgroup.mui` or a subclass. A plain `Group` with `MUIA_Group_Virtual` is clipped by `Group` itself.
+- `MUIM_List_Insert` leaves out an entry whose construct hook returns NULL and inserts the ones after it. The insertion previously ended at the first such entry.
+- `MUIM_Application_GetMenuCheck`, `GetMenuState`, `SetMenuCheck`, and `SetMenuState` look in the application's menustrip first and then in those of the windows. The two `Set` methods change every item that has the id.
+- `Window` acquires the display and runs `MUIM_Window_Setup` in one step, and releases the display if `Setup` fails.
+
+### Removed
+
+- `MUI_LIB_ENTRY`, `MUI_LIB_ARG`, and the `MUSHIN_GCC_NATIVE` blocks. No source used the first two, and no makefile in the tree defines the third.
+
 ## [2026-10-12]
 
 ### Fixed
 
 - Voyager locked up on a page change and crashed after a resize. `RecalcDisplay` lays the group out in place, and `AddEventHandler` unlinks a node that is still on the window list before `Insert`. `WindowLimits` runs only for a `NEWSIZE` whose limits differ from the current ones. A simple-refresh redraw drains `LAYERREFRESH` before the transfer-animation blit. Input handlers with 32-bit method ids go through `DoMethodA`. Family insert detaches a node only when both neighbours still point at it. Group attribute forwarding stops at a bounded walk. A virtgroup scroll that layout has already clamped is not applied again on the next `Update`.
 - `MUIM_GetConfigItem` stored the dataspace record address. Layout hooks read that address as a coordinate, which placed toolbars and the HTML group outside the window. Numeric items now store the `ULONG`. String items still store the pointer.
-- `Virtgroup` `Draw` returned without `MUIM_Virtgroup_BeginPaint`, so the HTML class never received a paint for the document. `Draw` calls `BeginPaint` after the background and `EndPaint` when the pass finishes, and forwards the draw flags on `MUIM_Draw`.
+- `Virtgroup` `Draw` did not send the private clip methods around the drawing of its contents, so the HTML class never received a paint for the document. `Draw` installs the clip after the background and removes it when the pass finishes, and forwards the draw flags on `MUIM_Draw`.
 - `Dispose` left a child whose neighbour no longer pointed back. The next `OM_GET` followed that pointer into freed memory on a Voyager tab change. Unlink drops a one-sided link and clears the node's own pointers. It does not splice a stale successor onto a live list. Family sort builds the replacement list with `NewList` and `AddTail`.
 - `MUIM_Window_Setup` ran before the screen render info existed. A subclass that reads `MUIA_Window_Screen` during `Setup` deadlocked on the public screen lock. Open fills in the screen render info first. `RecalcDisplay` lays out in place.
 - IBrowse opened with a blank HTML page. HTMLview paints from `MUIM_CustomBackfill`, and only when the rectangle is the virtual group's inner box. A full draw sends that method after the clip is installed. `DrawBackground` forwards a custom backfill and leaves the document pixels alone.

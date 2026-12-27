@@ -32,12 +32,6 @@
 
 extern struct Library *MUIMasterBase;
 
-#ifndef MUIM_Virtgroup_InstallClip
-#define MUIM_Virtgroup_InstallClip (MUIB_MUI | 0x00425b5c)
-#endif
-#ifndef MUIM_Virtgroup_RemoveClip
-#define MUIM_Virtgroup_RemoveClip  (MUIB_MUI | 0x0042da52)
-#endif
 #ifndef MUIM_Virtgroup_Update
 #define MUIM_Virtgroup_Update      (MUIB_MUI | 0x0042ffbf)
 #endif
@@ -162,6 +156,27 @@ IPTR Virtgroup__MUIM_InitChange(struct IClass *cl, Object *obj, Msg msg)
     return rc;
 }
 
+/* Virtgroup.mui itself in obj's class chain, or NULL. */
+static struct IClass *FindVirtgroupClass(Object *obj)
+{
+    struct IClass *c;
+
+    if (obj == NULL)
+        return NULL;
+
+    for (c = OCLASS(obj); c != NULL; c = c->cl_Super)
+    {
+        if (c->cl_ID != NULL && strcmp(c->cl_ID, MUIC_Virtgroup) == 0)
+            return c;
+    }
+    return NULL;
+}
+
+BOOL ZuneIsVirtgroup(Object *obj)
+{
+    return (BOOL) (FindVirtgroupClass(obj) != NULL);
+}
+
 /*
  * Layout clamps Virtgroup_Top/Left while group_layout_depth > 0, and Group
  * skips MUIM_Virtgroup_Update on that path (the hook already placed the
@@ -173,14 +188,7 @@ void ZuneVirtgroupCommitScroll(Object *obj)
     struct IClass *c;
     struct MUI_VirtgroupData *data;
 
-    if (obj == NULL)
-        return;
-
-    for (c = OCLASS(obj); c != NULL; c = c->cl_Super)
-    {
-        if (c->cl_ID != NULL && strcmp(c->cl_ID, MUIC_Virtgroup) == 0)
-            break;
-    }
+    c = FindVirtgroupClass(obj);
     if (c == NULL)
         return;
 

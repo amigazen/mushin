@@ -25,6 +25,10 @@
     (MUIB_Virtgroup | 0x00000002)        /* Zune: V1 ..g BOOL PRIV */
 
 
+/*** Private methods, sent by Group around the drawing of the contents *****/
+#define MUIM_Virtgroup_InstallClip (MUIB_MUI | 0x00425b5c)      /* PRIV */
+#define MUIM_Virtgroup_RemoveClip  (MUIB_MUI | 0x0042da52)      /* PRIV */
+
 extern const struct __MUIBuiltinClass _MUI_Virtgroup_desc;      /* PRIV */
 
 #endif /* _MUI_CLASSES_VIRTGROUP_H */

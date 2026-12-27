@@ -81,17 +81,12 @@
 /* Some SDI internal header */
 
 /*
- * Calling-convention names come from the NDK.  Same AMIGA / __SAVE_DS__
- * setup as support_amigaos.h, so whichever header is included first wins.
+ * Calling-convention names come from the NDK.  Same AMIGA setup as
+ * support_amigaos.h, so whichever header is included first wins.
  */
 #if defined(__GNUC__) && !defined(AMIGA) && !defined(__MORPHOS__) && !defined(__AROS__)
 #if defined(__mc68000__) || defined(__AMIGA__) || defined(__amigaos__)
 #define AMIGA 1
-#endif
-#endif
-#if defined(__GNUC__) && defined(MUSHIN_GCC_NATIVE)
-#ifndef __SAVE_DS__
-#define __SAVE_DS__
 #endif
 #endif
 #include <clib/compiler-specific.h>

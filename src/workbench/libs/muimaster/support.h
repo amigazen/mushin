@@ -177,4 +177,11 @@ ULONG IsObjectVisible(Object * child, struct Library *MUIMasterBase);
  * oldpos[] equal pos[] so the next HtmlView Update has no leftover delta. */
 void ZuneVirtgroupCommitScroll(Object *obj);
 
+/* True if obj is a Virtgroup.mui object or a subclass of it.  A plain Group
+ * with MUIA_Group_Virtual is not: it lacks the Virtgroup methods. */
+BOOL ZuneIsVirtgroup(Object *obj);
+
+/* True if a configdata setting is a number (classes/configdata.c). */
+BOOL ZuneConfigIsNumeric(ULONG id);
+
 #endif /* _MUIMASTER_SUPPORT_H */

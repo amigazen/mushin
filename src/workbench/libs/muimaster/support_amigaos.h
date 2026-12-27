@@ -26,16 +26,6 @@
 #endif
 #endif
 
-/*
- * This GCC library is not base-relative.  Defining __SAVE_DS__ first keeps
- * the NDK from turning it into __saveds (that would demand an A4 base).
- */
-#if defined(__GNUC__) && defined(MUSHIN_GCC_NATIVE)
-#ifndef __SAVE_DS__
-#define __SAVE_DS__
-#endif
-#endif
-
 #include <clib/compiler-specific.h>
 
 #ifndef ASM
@@ -52,20 +42,6 @@
 #endif
 #ifndef VARARGS68K
 #define VARARGS68K
-#endif
-
-/*
- * Public LVOs.  SAS/C jumps straight at these bodies, so they are register
- * entries via the NDK macros.  The GNU build points the jump table at sfdc
- * gatestubs, which call the bodies with stack arguments; those parameters
- * stay plain C or the gate and the prototype disagree.
- */
-#if defined(__GNUC__)
-#define MUI_LIB_ENTRY __ASM__
-#define MUI_LIB_ARG(reg, arg) arg
-#else
-#define MUI_LIB_ENTRY __ASM__ __SAVE_DS__
-#define MUI_LIB_ARG(reg, arg) __REG__(reg, arg)
 #endif
 
 #if !defined(__GNUC__)
@@ -107,7 +83,6 @@ LONG HexToLong(CONST_STRPTR s, ULONG *val);
 #define ZUNE_BUILTIN_COLORADJUST 1
 #define ZUNE_BUILTIN_COLORFIELD 1
 #define ZUNE_BUILTIN_CRAWLING 1
-#define ZUNE_BUILTIN_FLOATTEXT 1
 #define ZUNE_BUILTIN_DIRLIST 1
 #define ZUNE_BUILTIN_DTPIC 1
 #define ZUNE_BUILTIN_FLOATTEXT 1
@@ -195,13 +170,11 @@ int stricmp(const char *a, const char *b);
 int toupper(int c);
 int isdigit(int c);
 unsigned long strtoul(const char *nptr, char **endptr, int base);
+size_t strlcat(char *buf, const char *src, size_t len); /* PRIV */
 double ZuneSin(double x);
 double ZuneCos(double x);
 double ZuneAtan2(double y, double x);
 #endif
-#if defined(__SASC) || defined(__GNUC__) /* PRIV */
-size_t strlcat(char *buf, const char *src, size_t len); /* PRIV */
-#endif /* PRIV */
 Object *DoSuperNewTagList(struct IClass *cl, Object *obj,void *dummy, struct TagItem *tags);
 Object *VARARGS68K DoSuperNewTags(struct IClass *cl, Object *obj, void *dummy, ...);
 int VARARGS68K SPrintf(char *buf, const char *fmt, ...);

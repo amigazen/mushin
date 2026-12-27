@@ -2847,9 +2847,8 @@ IPTR List__MUIM_Insert(struct IClass *cl, Object *obj,
     struct MUIP_List_Insert *msg)
 {
     struct MUI_ListData *data = INST_DATA(cl, obj);
-    LONG pos, count, sort, active, until;
+    LONG pos, count, sort, active, until, tail, added;
     BOOL adjusted = FALSE;
-    BOOL failed = FALSE;
     APTR *toinsert;
 
     count = msg->count;
@@ -2902,44 +2901,32 @@ IPTR List__MUIM_Insert(struct IClass *cl, Object *obj,
         return ~0;
 
     until = pos + count;
+    tail = data->entries_num - pos;     /* old entries behind the gap */
     toinsert = msg->entries;
 
     if (!(PrepareInsertListEntries(data, pos, count)))
         return ~0;
 
-    while (pos < until)
+    /*
+     * A construct hook returns NULL for an entry it does not want in the
+     * list (WbMan does so for every file that is not a tool icon).  Such an
+     * entry is left out and the ones after it are still inserted.
+     */
+    added = 0;
+    for (; count > 0; count--, toinsert++)
     {
         struct ListEntry *lentry;
 
-        if (!(lentry = AllocListEntry(data)))
-        {
-            /* Panic, but we must be in a consistent state, so remove
-             * the space where the following list entries should have gone
-             */
-            RemoveListEntries(data, pos, until - pos);
-            return ~0;
-        }
+        lentry = AllocListEntry(data);
+        if (lentry == NULL)
+            break;
 
-        /* now call the construct method which returns us a pointer which
-           we need to store */
         lentry->data = (APTR) DoMethod(obj, MUIM_List_Construct,
             (IPTR) * toinsert, (IPTR) data->pool);
-        if (!lentry->data)
+        if (lentry->data == NULL)
         {
             FreeListEntry(data, lentry);
-            /* A construct hook may return NULL to skip one entry (WbMan
-             * does this for every file that is not a tool icon). The gap
-             * from PrepareInsertListEntries extends past entries_num, so
-             * RemoveListEntries would memmove a negative byte count and
-             * crash. Slide back only the entries that already existed. */
-            memmove(&data->entries[pos], &data->entries[until],
-                (data->entries_num - data->insert_position)
-                * sizeof(struct ListEntry *));
-            count = pos - data->insert_position;
-            if (!count)
-                return ~0;
-            failed = TRUE;
-            break;
+            continue;
         }
 
         lentry->flags |= ENTRY_RENDER;
@@ -2957,9 +2944,20 @@ IPTR List__MUIM_Insert(struct IClass *cl, Object *obj,
                 adjusted = TRUE;
         }
 
-        toinsert++;
         pos++;
+        added++;
     }
+
+    /*
+     * Fewer entries than the gap was made for: move the old entries up to
+     * the last new one.  RemoveListEntries() cannot do it, it derives the
+     * size from entries_num, which does not include the gap.
+     */
+    if (pos < until)
+        memmove(data->entries + pos, data->entries + until,
+            tail * sizeof(data->entries[0]));
+    if (added == 0)
+        return ~0;
     pos--;
 
     /* Recalculate the number of visible entries */
@@ -2999,11 +2997,11 @@ IPTR List__MUIM_Insert(struct IClass *cl, Object *obj,
     /* Update index of active entry */
     if (data->entries_active >= data->insert_position)
     {
-        active = data->entries_active + count;
+        active = data->entries_active + added;
         SET(obj, MUIA_List_Active, active);
     }
 
-    return failed ? ~0 : (ULONG) pos;
+    return (ULONG) pos;
 }
 
 /****** List.mui/MUIM_List_InsertSingle **************************************

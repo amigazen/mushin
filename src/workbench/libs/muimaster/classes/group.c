@@ -133,8 +133,6 @@ struct MUI_GroupData
                                  * children */
     /* MUI4 group with tabs */
     Object *titlegroup;
-    /* Previous layer clip while MUIM_Virtgroup_BeginPaint is active. */
-    APTR paint_clip;
 };
 
 /* Note:
@@ -156,15 +154,6 @@ struct MUI_GroupData
 #define GROUP_HSPACING    (1<<7)
 #define GROUP_VSPACING    (1<<8)
 #define GROUP_CHANGED     (1<<9)
-/* Set between Virtgroup BeginPaint and EndPaint. */
-#define GROUP_PAINTING    (1<<10)
-/*
- * Private virtual-group paint protocol.  HTML subclasses render the
- * document from BeginPaint, after the group background, and release the
- * clip in EndPaint.  A Draw that never sends these leaves the page blank.
- */
-#define MUIM_Virtgroup_BeginPaint 0x80425b5cUL
-#define MUIM_Virtgroup_EndPaint   0x8042da52UL
 /* Nest depth for InitChange/ExitChange lives in flags[23:16].  Voyager nests
  * ShowNStream InitChange around GotData's InitChange/ExitChange; a plain
  * flag made the inner ExitChange RecalcDisplay while the outer swap was
@@ -1466,62 +1455,15 @@ static struct Region *group_children_clip_region(struct IClass *cl,
 }
 
 /*
- * Clip the virtual group's visible box, then let the subclass paint.
- * Simple-refresh windows refuse InstallClipRegion; still return TRUE so
- * the subclass paints unclipped instead of leaving the page blank.
- * A failure that disposed the region must not be stored as a handle.
+ * Send MUIM_Virtgroup_InstallClip or MUIM_Virtgroup_RemoveClip.  They take
+ * no arguments, so the message is just the method id.
  */
-IPTR Group__MUIM_Virtgroup_BeginPaint(struct IClass *cl, Object *obj)
+static IPTR SendVirtgroupClip(Object *obj, ULONG method)
 {
-    struct MUI_GroupData *data = INST_DATA(cl, obj);
-    struct Region *region;
-    struct Rectangle rect;
-    APTR handle;
+    ULONG id;
 
-    (void)cl;
-
-    if (data->flags & GROUP_PAINTING)
-        return FALSE;
-    if (_mwidth(obj) <= 0 || _mheight(obj) <= 0)
-        return TRUE;
-
-    region = NewRegion();
-    if (region == NULL)
-        return TRUE;
-
-    rect.MinX = _mleft(obj);
-    rect.MinY = _mtop(obj);
-    rect.MaxX = _mright(obj);
-    rect.MaxY = _mbottom(obj);
-    if (rect.MaxX < rect.MinX || rect.MaxY < rect.MinY
-        || !OrRectRegion(region, &rect))
-    {
-        DisposeRegion(region);
-        return TRUE;
-    }
-
-    handle = MUI_AddClipRegion(muiRenderInfo(obj), region);
-    if (handle == (APTR)-1)
-        return TRUE;
-
-    data->paint_clip = handle;
-    data->flags |= GROUP_PAINTING;
-    return TRUE;
-}
-
-IPTR Group__MUIM_Virtgroup_EndPaint(struct IClass *cl, Object *obj)
-{
-    struct MUI_GroupData *data = INST_DATA(cl, obj);
-
-    (void)cl;
-
-    if (data->flags & GROUP_PAINTING)
-    {
-        MUI_RemoveClipRegion(muiRenderInfo(obj), data->paint_clip);
-        data->paint_clip = (APTR)-1;
-        data->flags &= ~GROUP_PAINTING;
-    }
-    return 0;
+    id = method;
+    return DoMethodA(obj, (Msg) &id);
 }
 
 /**************************************************************************
@@ -1538,6 +1480,7 @@ IPTR Group__MUIM_Draw(struct IClass *cl, Object *obj,
     int page;
     struct Region *region = NULL;
     APTR clip = (APTR) - 1;
+    BOOL virtclip;
 
     if (data->flags & GROUP_CHANGING)
         return FALSE;
@@ -1700,18 +1643,18 @@ IPTR Group__MUIM_Draw(struct IClass *cl, Object *obj,
     }
 
     /*
-     * After the background.  DoMethod() drops a 32-bit method id, so
-     * this is DoMethodA.  BeginPaint only installs the clip.  HTMLview
-     * paints from CustomBackfill, and only when the rectangle is the
-     * inner box.  Area's frame pass uses the outer rect, which that
-     * check rejects, so ask for the inner box once the clip is on.
+     * Virtgroup.mui clips to its inner box while the contents are drawn,
+     * and subclasses hook those two methods.  A plain Group that only has
+     * MUIA_Group_Virtual set does not know them and gets its clip region
+     * further down.  HTMLview paints from CustomBackfill, and only when the
+     * rectangle is the inner box.  Area's frame pass uses the outer rect,
+     * which that check rejects, so ask for the inner box once the clip is
+     * on.
      */
-    if (data->flags & GROUP_VIRTUAL)
+    virtclip = (data->flags & GROUP_VIRTUAL) && ZuneIsVirtgroup(obj);
+    if (virtclip)
     {
-        struct MUIP_Group_ExitChange pmsg;
-
-        pmsg.MethodID = MUIM_Virtgroup_BeginPaint;
-        if (!DoMethodA(obj, (Msg)&pmsg))
+        if (!SendVirtgroupClip(obj, MUIM_Virtgroup_InstallClip))
         {
             data->old_virt_offx = data->virt_offx;
             data->old_virt_offy = data->virt_offy;
@@ -1842,13 +1785,8 @@ IPTR Group__MUIM_Draw(struct IClass *cl, Object *obj,
         MUI_RemoveClipRegion(muiRenderInfo(obj), clip);
     }
 
-    if (data->flags & GROUP_VIRTUAL)
-    {
-        struct MUIP_Group_ExitChange pmsg;
-
-        pmsg.MethodID = MUIM_Virtgroup_EndPaint;
-        DoMethodA(obj, (Msg)&pmsg);
-    }
+    if (virtclip)
+        SendVirtgroupClip(obj, MUIM_Virtgroup_RemoveClip);
 
     data->old_virt_offx = data->virt_offx;
     data->old_virt_offy = data->virt_offy;
@@ -4029,10 +3967,6 @@ BOOPSI_DISPATCHER(IPTR, Group_Dispatcher, cl, obj, msg)
         return Group__MUIM_Cleanup(cl, obj, (APTR) msg);
     case MUIM_Draw:
         return Group__MUIM_Draw(cl, obj, (APTR) msg);
-    case MUIM_Virtgroup_BeginPaint:
-        return Group__MUIM_Virtgroup_BeginPaint(cl, obj);
-    case MUIM_Virtgroup_EndPaint:
-        return Group__MUIM_Virtgroup_EndPaint(cl, obj);
 
     case MUIM_FindUData:
         return Group__MUIM_FindUData(cl, obj, (APTR) msg);

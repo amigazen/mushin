@@ -794,6 +794,17 @@ IPTR String__OM_GET(struct IClass *cl, Object *obj, struct opGet *msg)
 #undef STORE
 }
 
+/*
+ * Prefs hold pen specs as strings ("m5", ...).  Hand over the string itself;
+ * its address would be parsed as a spec, fail, and leave the text in pen 0.
+ */
+static void String_ObtainPen(Object *obj, CONST_STRPTR spec,
+    struct MUI_PenSpec_intern *pen)
+{
+    zune_pen_string_to_intern(spec, pen);
+    zune_penspec_setup(pen, muiRenderInfo(obj));
+}
+
 /**************************************************************************
  MUIM_Setup
 **************************************************************************/
@@ -801,41 +812,20 @@ IPTR String__MUIM_Setup(struct IClass *cl, Object *obj,
     struct MUIP_Setup *msg)
 {
     struct MUI_StringData *data = INST_DATA(cl, obj);
+    struct ZunePrefsNew *prefs;
 
     if (0 == DoSuperMethodA(cl, obj, (Msg) msg))
         return FALSE;
 
+    prefs = (muiGlobalInfo(obj))->mgi_Prefs;
     data->is_active = FALSE;
-    set(obj, MUIA_Background,
-        (IPTR) (muiGlobalInfo(obj))->mgi_Prefs->string_bg_inactive);
+    set(obj, MUIA_Background, (IPTR) prefs->string_bg_inactive);
 
-    /*
-     * Prefs hold CONST_STRPTR pen specs ("m5", ...). Pass the string, not
-     * &pointer - otherwise buf[0] is a pointer high byte, parse fails, and
-     * text falls back to pen 0 (grey on WB).
-     */
-    zune_pen_string_to_intern(
-        (muiGlobalInfo(obj))->mgi_Prefs->string_text_inactive,
-        &data->inactive_text);
-    zune_penspec_setup(&data->inactive_text, muiRenderInfo(obj));
-
-    zune_pen_string_to_intern(
-        (muiGlobalInfo(obj))->mgi_Prefs->string_text_active,
-        &data->active_text);
-    zune_penspec_setup(&data->active_text, muiRenderInfo(obj));
-
-    zune_pen_string_to_intern(
-        (muiGlobalInfo(obj))->mgi_Prefs->string_text_marked,
-        &data->marked_text);
-    zune_penspec_setup(&data->marked_text, muiRenderInfo(obj));
-
-    zune_pen_string_to_intern(
-        (muiGlobalInfo(obj))->mgi_Prefs->string_bg_marked, &data->marked_bg);
-    zune_penspec_setup(&data->marked_bg, muiRenderInfo(obj));
-
-    zune_pen_string_to_intern(
-        (muiGlobalInfo(obj))->mgi_Prefs->string_cursor, &data->cursor);
-    zune_penspec_setup(&data->cursor, muiRenderInfo(obj));
+    String_ObtainPen(obj, prefs->string_text_inactive, &data->inactive_text);
+    String_ObtainPen(obj, prefs->string_text_active, &data->active_text);
+    String_ObtainPen(obj, prefs->string_text_marked, &data->marked_text);
+    String_ObtainPen(obj, prefs->string_bg_marked, &data->marked_bg);
+    String_ObtainPen(obj, prefs->string_cursor, &data->cursor);
 
     {
         struct MUIP_Window_AddEventHandler amsg;

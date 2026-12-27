@@ -132,8 +132,19 @@ struct MUI_ApplicationData
     struct DiskObject       *app_DefaultDiskObject; /* This is complete
                                                      * object managed by
                                                      * the class */
-    struct NewMenu          *app_LegacyMenu; /* borrowed; not freed */
+    struct NewMenu          *app_NewMenu; /* MUIA_Application_Menu, owned
+                                           * by the application */
 };
+
+/* Build the menustrip object for a MUIA_Application_Menu table. */
+static Object *MenustripFromNewMenu(struct NewMenu *table)
+{
+    IPTR args[2];
+
+    args[0] = (IPTR) table;
+    args[1] = 0;                /* no MUIO_MenustripNM_#? flags */
+    return MUI_MakeObjectA(MUIO_MenustripNM, args);
+}
 
 struct timerequest_ext
 {
@@ -560,7 +571,7 @@ static IPTR Application__OM_NEW(struct IClass *cl, Object *obj,
             break;
 
         case MUIA_Application_Menu_:
-            data->app_LegacyMenu = (struct NewMenu *)tag->ti_Data;
+            data->app_NewMenu = (struct NewMenu *) tag->ti_Data;
             break;
 
         case MUIA_Application_Menustrip:
@@ -742,25 +753,20 @@ static IPTR Application__OM_NEW(struct IClass *cl, Object *obj,
     }
 
     /*
-     * MUIA_Application_Menu is the pre-menustrip NewMenu table. IBrowse
-     * still passes that and then calls the obsolete check/state methods.
-     * Build the object strip once so those calls hit real items.
+     * Applications written for MUI 2 (IBrowse is one) pass a NewMenu table
+     * instead of a menustrip.  From here on both kinds are the same; an
+     * explicit MUIA_Application_Menustrip takes precedence.
      */
-    if (data->app_LegacyMenu != NULL && data->app_Menustrip == NULL)
+    if (data->app_Menustrip == NULL && data->app_NewMenu != NULL)
     {
-        IPTR params[2];
-
-        params[0] = (IPTR)data->app_LegacyMenu;
-        params[1] = 0;
-        data->app_Menustrip = MUI_MakeObjectA(MUIO_MenustripNM, params);
+        data->app_Menustrip = MenustripFromNewMenu(data->app_NewMenu);
+        ZuneTrace("zune: App menu table %lx strip %lx\n",
+            (ULONG) data->app_NewMenu, (ULONG) data->app_Menustrip);
         if (data->app_Menustrip == NULL)
         {
-            ZuneTrace("zune: App OM_NEW legacy menu failed\n");
             CoerceMethod(cl, obj, OM_DISPOSE);
             return 0;
         }
-        ZuneTrace("zune: App legacy menu %lx strip %lx\n",
-            (ULONG)data->app_LegacyMenu, (ULONG)data->app_Menustrip);
     }
 
     if (data->app_Menustrip)
@@ -1384,7 +1390,7 @@ static IPTR Application__OM_GET(struct IClass *cl, Object *obj,
             msg->opg_Storage);
 
     case MUIA_Application_Menu_:
-        STORE = (IPTR) data->app_LegacyMenu;
+        STORE = (IPTR) data->app_NewMenu;
         return TRUE;
 
     case MUIA_Application_Menustrip:
@@ -2673,66 +2679,132 @@ static IPTR Application__MUIM_CheckRefresh(struct IClass *cl, Object *obj,
     return 0;
 }
 
-/*
- * Get/SetMenuCheck and Get/SetMenuState. The id is msg[1], the value
- * being set is msg[2]. Search each window strip, then the application
- * strip built from the legacy NewMenu.
- */
-static IPTR Application__Menu(struct IClass *cl, Object *obj, ULONG *msg,
-    BOOL setting, ULONG attr)
+/* The menu item whose MUIA_UserData is id, or NULL. */
+static Object *FindMenuitem(Object *strip, ULONG id)
 {
-    struct MUI_ApplicationData *data = INST_DATA(cl, obj);
-    struct MinList *children = NULL;
-    Object *state;
-    Object *child;
-    Object *strip;
-    Object *item;
-    IPTR value;
     struct MUIP_FindUData fmsg;
-    struct TagItem tags[2];
-    struct opSet setmsg;
-    struct opGet getmsg;
 
-    value = 0;
-    get(data->app_WindowFamily, MUIA_Family_List, &children);
-    state = NULL;
-    if (children != NULL)
-        state = (Object *)children->mlh_Head;
-    while (state != NULL && (child = NextObject(&state)))
+    if (strip == NULL)
+        return NULL;
+    fmsg.MethodID = MUIM_FindUData;
+    fmsg.udata = id;
+    return (Object *) DoMethodA(strip, (Msg) &fmsg);
+}
+
+/*
+ * Step through the windows that show a menustrip of their own.  *state
+ * starts as the head of the window list.  Windows that share the
+ * application's strip are passed over.
+ */
+static Object *NextWindowStrip(struct MUI_ApplicationData *data,
+    Object **state)
+{
+    Object *win;
+    Object *strip;
+
+    while ((win = NextObject(state)) != NULL)
     {
         strip = NULL;
-        get(child, MUIA_Window_Menustrip, &strip);
-        if (strip == NULL)
-            strip = data->app_Menustrip;
-        item = NULL;
-        if (strip != NULL)
-        {
-            fmsg.MethodID = MUIM_FindUData;
-            fmsg.udata = msg[1];
-            item = (Object *)DoMethodA(strip, (Msg)&fmsg);
-        }
-        if (item == NULL)
-            continue;
-        if (setting)
-        {
-            tags[0].ti_Tag = attr;
-            tags[0].ti_Data = msg[2];
-            tags[1].ti_Tag = TAG_DONE;
-            setmsg.MethodID = OM_SET;
-            setmsg.ops_AttrList = tags;
-            setmsg.ops_GInfo = NULL;
-            DoMethodA(item, (Msg)&setmsg);
-        }
-        else
-        {
-            getmsg.MethodID = OM_GET;
-            getmsg.opg_AttrID = attr;
-            getmsg.opg_Storage = &value;
-            DoMethodA(item, (Msg)&getmsg);
-            return value;
-        }
+        get(win, MUIA_Window_Menustrip, &strip);
+        if (strip != NULL && strip != data->app_Menustrip)
+            return strip;
     }
+    return NULL;
+}
+
+static Object *FirstWindow(struct MUI_ApplicationData *data)
+{
+    struct MinList *windows;
+
+    windows = NULL;
+    get(data->app_WindowFamily, MUIA_Family_List, &windows);
+    return windows != NULL ? (Object *) windows->mlh_Head : NULL;
+}
+
+/*
+ * MUIM_Application_GetMenuCheck and GetMenuState: the application's own
+ * strip is asked first, then those of the windows.
+ */
+static IPTR GetMenuitemFlag(struct MUI_ApplicationData *data, ULONG id,
+    ULONG attr)
+{
+    Object *state;
+    Object *strip;
+    Object *item;
+    IPTR flag;
+
+    item = FindMenuitem(data->app_Menustrip, id);
+    state = FirstWindow(data);
+    while (item == NULL && state != NULL)
+    {
+        strip = NextWindowStrip(data, &state);
+        if (strip == NULL)
+            break;
+        item = FindMenuitem(strip, id);
+    }
+
+    flag = FALSE;
+    if (item != NULL)
+        get(item, attr, &flag);
+    return flag;
+}
+
+/*
+ * MUIM_Application_SetMenuCheck and SetMenuState: the same id may exist in
+ * several strips, all of them are changed.
+ */
+static IPTR SetMenuitemFlag(struct MUI_ApplicationData *data, ULONG id,
+    ULONG attr, LONG flag)
+{
+    Object *state;
+    Object *strip;
+    Object *item;
+
+    strip = data->app_Menustrip;
+    state = FirstWindow(data);
+    do
+    {
+        item = FindMenuitem(strip, id);
+        if (item != NULL)
+            set(item, attr, flag != 0);
+        strip = (state != NULL) ? NextWindowStrip(data, &state) : NULL;
+    }
+    while (strip != NULL);
     return 0;
+}
+
+static IPTR Application__MUIM_GetMenuCheck(struct IClass *cl, Object *obj,
+    struct MUIP_Application_GetMenuCheck *msg)
+{
+    struct MUI_ApplicationData *data = INST_DATA(cl, obj);
+
+    return GetMenuitemFlag(data, msg->MenuID, MUIA_Menuitem_Checked);
+}
+
+static IPTR Application__MUIM_GetMenuState(struct IClass *cl, Object *obj,
+    struct MUIP_Application_GetMenuState *msg)
+{
+    struct MUI_ApplicationData *data = INST_DATA(cl, obj);
+
+    return GetMenuitemFlag(data, msg->MenuID, MUIA_Menuitem_Enabled);
+}
+
+static IPTR Application__MUIM_SetMenuCheck(struct IClass *cl, Object *obj,
+    struct MUIP_Application_SetMenuCheck *msg)
+{
+    struct MUI_ApplicationData *data = INST_DATA(cl, obj);
+
+    return SetMenuitemFlag(data, msg->MenuID, MUIA_Menuitem_Checked,
+        msg->stat);
+}
+
+static IPTR Application__MUIM_SetMenuState(struct IClass *cl, Object *obj,
+    struct MUIP_Application_SetMenuState *msg)
+{
+    struct MUI_ApplicationData *data = INST_DATA(cl, obj);
+
+    return SetMenuitemFlag(data, msg->MenuID, MUIA_Menuitem_Enabled,
+        msg->stat);
 }
 
 /*
@@ -2759,17 +2831,13 @@ BOOPSI_DISPATCHER(IPTR, Application_Dispatcher, cl, obj, msg)
     case MUIM_Application_RemInputHandler:
         return Application__MUIM_RemInputHandler(cl, obj, (APTR) msg);
     case MUIM_Application_GetMenuCheck:
-        return Application__Menu(cl, obj, (ULONG *)msg, FALSE,
-            MUIA_Menuitem_Checked);
+        return Application__MUIM_GetMenuCheck(cl, obj, (APTR) msg);
     case MUIM_Application_GetMenuState:
-        return Application__Menu(cl, obj, (ULONG *)msg, FALSE,
-            MUIA_Menuitem_Enabled);
+        return Application__MUIM_GetMenuState(cl, obj, (APTR) msg);
     case MUIM_Application_SetMenuCheck:
-        return Application__Menu(cl, obj, (ULONG *)msg, TRUE,
-            MUIA_Menuitem_Checked);
+        return Application__MUIM_SetMenuCheck(cl, obj, (APTR) msg);
     case MUIM_Application_SetMenuState:
-        return Application__Menu(cl, obj, (ULONG *)msg, TRUE,
-            MUIA_Menuitem_Enabled);
+        return Application__MUIM_SetMenuState(cl, obj, (APTR) msg);
     case MUIM_Application_Input:
         return Application__MUIM_Input(cl, obj, (APTR) msg);
     case MUIM_Application_InputBuffered:
