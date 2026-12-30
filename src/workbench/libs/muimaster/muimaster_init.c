@@ -108,7 +108,7 @@ struct Library *CyberGfxBase;
 #define ASL_MIN_VERSION         37
 #define LAYERS_MIN_VERSION      37
 #define COMMODITIES_MIN_VERSION 37
-#define REXXSYS_MIN_VERSION     37
+#define REXXSYS_MIN_VERSION     36      /* OS 3.1 has 36.x */
 #define GADTOOLS_MIN_VERSION    37
 #define KEYMAP_MIN_VERSION      37
 #define LOCALE_MIN_VERSION      38
