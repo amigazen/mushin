@@ -3391,6 +3391,90 @@ IPTR List__MUIM_Jump(struct IClass *cl, Object *obj,
     return TRUE;
 }
 
+/* Up to this many entries behind the sorted ones are inserted one by one */
+#define SORT_INSERT_MAX 8
+
+static LONG CompareListEntries(Object *obj, struct ListEntry *entry1,
+    struct ListEntry *entry2)
+{
+    struct MUIP_List_Compare cmpmsg =
+        { MUIM_List_Compare, NULL, NULL, 0, 0 };
+
+    cmpmsg.entry1 = entry1->data;
+    cmpmsg.entry2 = entry2->data;
+    return (LONG) DoMethodA(obj, (Msg) & cmpmsg);
+}
+
+/**************************************************************************
+ Insert the entries from "sorted" on into the sorted ones before them, by
+ binary search.  Needs no memory.  Returns the lowest index that changed.
+**************************************************************************/
+static LONG InsertSortEntries(Object *obj, struct ListEntry **entries,
+    LONG sorted, LONG count)
+{
+    LONG lowest = count;
+
+    for (; sorted < count; sorted++)
+    {
+        struct ListEntry *entry = entries[sorted];
+        LONG low = 0, high = sorted;
+
+        while (low < high)
+        {
+            LONG mid = (low + high) / 2;
+
+            if (CompareListEntries(obj, entries[mid], entry) > 0)
+                high = mid;
+            else
+                low = mid + 1;
+        }
+        if (low < sorted)
+        {
+            memmove(&entries[low + 1], &entries[low],
+                (sorted - low) * sizeof(entries[0]));
+            entries[low] = entry;
+            if (low < lowest)
+                lowest = low;
+        }
+    }
+    return lowest;
+}
+
+/**************************************************************************
+ Merge sort.  "temp" has room for "count" pointers.
+**************************************************************************/
+static void MergeSortEntries(Object *obj, struct ListEntry **entries,
+    struct ListEntry **temp, LONG count)
+{
+    LONG width, start;
+
+    for (width = 1; width < count; width *= 2)
+    {
+        for (start = 0; start + width < count; start += 2 * width)
+        {
+            LONG left = 0, right = start + width, to = start;
+            LONG end = right + width;
+
+            if (end > count)
+                end = count;
+            if (CompareListEntries(obj, entries[right - 1],
+                    entries[right]) <= 0)
+                continue;       /* already in order */
+
+            CopyMem(&entries[start], temp, width * sizeof(entries[0]));
+            while (left < width && right < end)
+            {
+                if (CompareListEntries(obj, temp[left], entries[right]) <= 0)
+                    entries[to++] = temp[left++];
+                else
+                    entries[to++] = entries[right++];
+            }
+            while (left < width)
+                entries[to++] = temp[left++];
+        }
+    }
+}
+
 /****** List.mui/MUIM_List_Sort **********************************************
 *
 *   NAME
@@ -3417,55 +3501,54 @@ IPTR List__MUIM_Sort(struct IClass *cl, Object *obj,
     struct MUIP_List_Sort *msg)
 {
     struct MUI_ListData *data = INST_DATA(cl, obj);
-
-    int i, j, max;
-    struct MUIP_List_Compare cmpmsg =
-        { MUIM_List_Compare, NULL, NULL, 0, 0 };
-    BOOL changed = FALSE;
+    struct ListEntry **entries = data->entries;
+    struct ListEntry **temp = NULL;
+    struct ListEntry *active = NULL;
+    LONG count = data->entries_num;
+    LONG sorted, i;
 
     D(bug("[Zune:List] %s()\n", __func__);)
 
-    if (data->entries_num > 1)
+    /* How many entries are in order already? */
+    for (sorted = 1; sorted < count; sorted++)
     {
-        /*
-           Simple sort algorithm. Feel free to improve it.
-         */
-        for (i = 0; i < data->entries_num - 1; i++)
-        {
-            max = i;
-            for (j = i + 1; j < data->entries_num; j++)
-            {
-                cmpmsg.entry1 = data->entries[max]->data;
-                cmpmsg.entry2 = data->entries[j]->data;
-                if ((LONG) DoMethodA(obj, (Msg) & cmpmsg) > 0)
-                {
-                    max = j;
-                }
-            }
-            if (i != max)
-            {
-                APTR tmp = data->entries[i];
-                data->entries[i] = data->entries[max];
-                data->entries[i]->flags |= ENTRY_RENDER;
-                data->entries[max] = tmp;
-                data->entries[max]->flags |= ENTRY_RENDER;
-                if (data->entries_active == i)
-                    data->entries_active = max;
-                else if (data->entries_active == max)
-                    data->entries_active = i;
-                changed = TRUE;
-            }
-        }
+        if (CompareListEntries(obj, entries[sorted - 1],
+                entries[sorted]) > 0)
+            break;
+    }
+    if (sorted >= count)
+        return 0;
+
+    if (data->entries_active >= 0 && data->entries_active < count)
+        active = entries[data->entries_active];
+
+    if (count - sorted > SORT_INSERT_MAX)
+        temp = AllocVec(count * sizeof(struct ListEntry *), MEMF_ANY);
+    if (temp != NULL)
+    {
+        MergeSortEntries(obj, entries, temp, count);
+        FreeVec(temp);
+        i = 0;
+    }
+    else
+        i = InsertSortEntries(obj, entries, sorted, count);
+
+    for (; i < count; i++)
+        entries[i]->flags |= ENTRY_RENDER;
+
+    /* The active entry stays the active one at its new place */
+    if (active != NULL)
+    {
+        for (i = 0; entries[i] != active; i++)
+            ;
+        data->entries_active = i;
     }
 
-    if (changed)
-    {
-        data->flags |= LIST_CHANGED;
-        if (!(data->update & UPDATEMODE_ALL))
-            data->update = UPDATEMODE_NEEDED;
-        if (!(data->flags & LIST_QUIET))
-            MUI_Redraw(obj, MADF_DRAWUPDATE);
-    }
+    data->flags |= LIST_CHANGED;
+    if (!(data->update & UPDATEMODE_ALL))
+        data->update = UPDATEMODE_NEEDED;
+    if (!(data->flags & LIST_QUIET))
+        MUI_Redraw(obj, MADF_DRAWUPDATE);
 
     return 0;
 }
